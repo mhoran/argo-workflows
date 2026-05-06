@@ -253,3 +253,57 @@ func TestCheckAcquireNotifiesCorrectKeyForTemplateSemaphore(t *testing.T) {
 		})
 	}
 }
+
+// testTryAcquireRemovesAcquirerNotFrontFromPending verifies that the actual acquirer is
+// removed from the pending queue, not the front node, when a non-front workflow node
+// has acquired the semaphore. This can happen when the second node is from the same
+// workflow as the front node and acquires the semaphore out of order (allowed by
+// isSameWorkflowNodeKeys check in tryAcquire).
+func testTryAcquireRemovesAcquirerNotFrontFromPending(t *testing.T, factory semaphoreFactory) {
+	t.Helper()
+	ctx := logging.TestContext(t.Context())
+	notified := make(map[string]bool)
+	nextWorkflow := func(key string) {
+		notified[key] = true
+	}
+
+	s, sessionProxy, cleanup := factory(ctx, t, "bar", "default", 1, nextWorkflow)
+	defer cleanup()
+
+	tx := sessionProxy
+	now := time.Now()
+
+	require.NoError(t, s.addToQueue(ctx, "default/wf-A/node-1", 0, now))
+	require.NoError(t, s.addToQueue(ctx, "default/wf-A/node-2", 0, now.Add(time.Second)))
+
+	acquired, _ := s.tryAcquire(ctx, "default/wf-A/node-2", tx)
+	require.True(t, acquired)
+
+	pending, err := s.getCurrentPending(ctx)
+	require.NoError(t, err)
+
+	assert.Contains(t, pending, "default/wf-A/node-1",
+		"node-1 must remain pending when node-2 acquires the lock")
+	assert.NotContains(t, pending, "default/wf-A/node-2",
+		"node-2 must be removed from pending after acquires the lock")
+
+	released := s.release(ctx, "default/wf-A/node-2")
+	assert.True(t, released)
+	require.NoError(t, s.removeFromQueue(ctx, "default/wf-A/node-2"))
+
+	pending2, err := s.getCurrentPending(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, pending2, "default/wf-A/node-1",
+		"node-1 must still be pending after node-2 releases the lock")
+
+	assert.True(t, notified["default/wf-A"],
+		"node-1's workflow must be notified on release so it can acquire the lock")
+}
+
+func TestTryAcquireRemovesAcquirerNotFrontFromPending(t *testing.T) {
+	for name, factory := range semaphoreFactories {
+		t.Run(name, func(t *testing.T) {
+			testTryAcquireRemovesAcquirerNotFrontFromPending(t, factory)
+		})
+	}
+}

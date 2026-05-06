@@ -241,7 +241,7 @@ func (s *prioritySemaphore) tryAcquire(ctx context.Context, holderKey string, tx
 		return false, msg
 	}
 	if s.acquire(ctx, holderKey, tx) {
-		s.pending.pop()
+		s.pending.remove(holderKey)
 		limit := s.getLimit(ctx)
 		logger.WithFields(logging.Fields{
 			"name":      s.name,
