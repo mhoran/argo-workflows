@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -1337,4 +1338,107 @@ func TestPodSpecPatchTemplateLevel(t *testing.T) {
 	}
 	require.NotNil(t, mainContainer)
 	assert.Equal(t, "25Mi", mainContainer.Resources.Requests.Memory().String())
+}
+
+// TestProcessNextItem_RejectsRecentlyCompletedByUID guards against the dispatch race that
+// lets a completed workflow be re-processed when a pod event re-queues it before the
+// workflow informer cache catches up.
+func TestProcessNextItem_RejectsRecentlyCompletedByUID(t *testing.T) {
+	ctx := context.Background()
+
+	wf := wfv1.MustUnmarshalWorkflow(`
+metadata:
+  name: my-wf
+  namespace: test
+  uid: completed-instance-uid
+spec:
+  entrypoint: main
+  templates:
+    - name: main
+      container:
+        image: my-image
+`)
+
+	cancel, controller := newController(ctx, wf)
+	defer cancel()
+
+	controller.recordCompletedWorkflow(wf.UID)
+
+	assert.True(t, controller.processNextItem(ctx))
+
+	expectNamespacedWorkflow(ctx, controller, "test", "my-wf", func(wf *wfv1.Workflow) {
+		require.NotNil(t, wf)
+		assert.Empty(t, string(wf.Status.Phase),
+			"workflow with UID in recentCompletions must not be processed regardless of cached phase")
+	})
+}
+
+// TestProcessNextItem_AllowsNewWorkflowWithRecycledName ensures the recently-completed
+// guard does not incorrectly reject a freshly-created workflow that happens to share a
+// name with a recently-completed one.
+func TestProcessNextItem_AllowsNewWorkflowWithRecycledName(t *testing.T) {
+	ctx := context.Background()
+
+	wf := wfv1.MustUnmarshalWorkflow(`
+metadata:
+  name: my-wf
+  namespace: test
+  uid: new-instance-uid
+spec:
+  entrypoint: main
+  templates:
+    - name: main
+      container:
+        image: my-image
+`)
+
+	cancel, controller := newController(ctx, wf)
+	defer cancel()
+
+	// A prior instance with the same namespace/name was recently completed, but with a
+	// different UID. The new instance must not be blocked.
+	controller.recordCompletedWorkflow(types.UID("old-instance-uid"))
+
+	assert.True(t, controller.processNextItem(ctx))
+
+	expectNamespacedWorkflow(ctx, controller, "test", "my-wf", func(wf *wfv1.Workflow) {
+		require.NotNil(t, wf)
+		assert.Equal(t, wfv1.WorkflowRunning, wf.Status.Phase,
+			"new workflow with a recycled name must run; its UID is not in recentCompletions")
+	})
+}
+
+// TestPersistUpdates_RecordsCompletedWorkflowImmediately verifies that persistUpdates
+// records a workflow's UID in recentCompletions as soon as the workflow reaches a
+// fulfilled phase, without waiting for the informer to propagate the update.
+func TestPersistUpdates_RecordsCompletedWorkflowImmediately(t *testing.T) {
+	ctx := context.Background()
+
+	wf := wfv1.MustUnmarshalWorkflow(`
+metadata:
+  name: my-completing-wf
+  namespace: test
+  uid: persist-completion-uid
+spec:
+  entrypoint: main
+  templates:
+    - name: main
+      container:
+        image: my-image
+`)
+
+	cancel, controller := newController(ctx, wf)
+	defer cancel()
+
+	assert.True(t, controller.processNextItem(ctx))
+
+	woc := newWorkflowOperationCtx(wf, controller)
+	woc.operate(ctx)
+	require.Equal(t, wfv1.WorkflowRunning, woc.wf.Status.Phase)
+	makePodsPhase(ctx, woc, apiv1.PodSucceeded)
+	woc.operate(ctx)
+	require.Equal(t, wfv1.WorkflowSucceeded, woc.wf.Status.Phase)
+
+	assert.True(t, controller.checkRecentlyCompleted(wf.UID),
+		"persistUpdates must record the workflow's UID in recentCompletions when it transitions to a fulfilled phase")
 }
